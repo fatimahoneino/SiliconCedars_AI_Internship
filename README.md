@@ -46,4 +46,4 @@ python -m telcopulse.create_dataset;  python -m telcopulse.evaluate
 |---|---|---|
 | `exercise-2-rag-evaluation` | 5 | required phrase, correct source, correct refusal |
 | `exercise-4-tool-selection` | 5 | correct tool sequence, no repeated calls |
-| `telcopulse-supervisor-evaluation` | 11 | correct route, completed, facts, chart created, no fallback |
+| `telcopulse-supervisor-evaluation-v2` | 17 | route, agent status, chart type, facts, two-way report, completed, no fallback |

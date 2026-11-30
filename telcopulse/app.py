@@ -41,6 +41,17 @@ def render_chart(spec):
     components.html(CHART_HTML.replace("SPEC", safe_spec), height=320)
 
 
+def show_details(entry):
+    """Show the two-way trail, the agent's report status and the checks."""
+    with st.expander("Execution details"):
+        st.write(" → ".join(entry.get("agent_trail", [])))
+        if entry.get("status"):
+            st.write(f"Agent report: `{entry['status']}`")
+        for check in entry.get("checks", []):
+            st.write(f"- {check}")
+        st.write(f"Retries: {entry.get('retries', 0)} · Completed: {entry.get('completed')}")
+
+
 @st.cache_resource
 def get_app():
     load_config()
@@ -80,6 +91,7 @@ def main():
             "Which subscribers have the highest churn risk?\n"
             "What offer is allowed after two failed renewals?\n"
             "Chart risk: Lebanon 2, Jordan 2, Egypt 1\n"
+            "Now show it as a pie chart\n"
             "Research mobile VAS retention in MENA\n"
             "اكتب مسودة عرض مجانية لمدة ثلاثة أيام",
             language=None,
@@ -98,10 +110,7 @@ def main():
                 with st.expander("Sources"):
                     for source in entry["sources"]:
                         st.write(f"- {source}")
-            with st.expander("Execution details"):
-                st.write(" → ".join(entry["agent_trail"]))
-                st.write(f"Retries: {entry['retries']}")
-                st.write(f"Completed: {entry['completed']}")
+            show_details(entry)
 
     question = st.chat_input("Ask TelcoPulse about fictional operations")
     if not question:
@@ -122,27 +131,27 @@ def main():
             with st.expander("Sources"):
                 for source in result["sources"]:
                     st.write(f"- {source}")
-        with st.expander("Execution details"):
-            st.write(" → ".join(result.get("agent_trail", [])))
-            st.write(f"Retries: {result.get('retries', 0)}")
-            st.write(f"Completed: {completed}")
+        entry = {
+            "question": question,
+            "answer": result["answer"],
+            "route": route,
+            "chart": result.get("chart"),
+            "sources": result.get("sources", []),
+            "agent_trail": result.get("agent_trail", []),
+            "status": result.get("report_status", ""),
+            "checks": result.get("checks", []),
+            "retries": result.get("retries", 0),
+            "completed": completed,
+            "elapsed_ms": result["elapsed_ms"],
+        }
+        show_details(entry)
 
     stats = st.session_state.stats
     stats["total"] += 1
     stats["completed"] += int(completed)
     stats["retries"] += result.get("retries", 0)
     stats["duration"] += result["elapsed_ms"]
-    st.session_state.history.append({
-        "question": question,
-        "answer": result["answer"],
-        "route": route,
-        "chart": result.get("chart"),
-        "sources": result.get("sources", []),
-        "agent_trail": result.get("agent_trail", []),
-        "retries": result.get("retries", 0),
-        "completed": completed,
-        "elapsed_ms": result["elapsed_ms"],
-    })
+    st.session_state.history.append(entry)
     st.rerun()
 
 
