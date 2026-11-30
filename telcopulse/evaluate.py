@@ -14,54 +14,60 @@ app = build_app()
 
 
 def supervisor_target(inputs):
-    # A fresh thread for each question, so answers do not influence each other.
-    result = ask(app, inputs["question"], thread_id=str(uuid.uuid4()))
+    # One new thread per example; all turns share it, so memory is tested.
+    thread_id = str(uuid.uuid4())
+    for turn in inputs["turns"]:
+        result = ask(app, turn, thread_id=thread_id)
     return {
         "route": result["route"],
+        "status": result.get("report_status", ""),
         "answer": result["answer"],
-        "has_chart": bool(result.get("chart")),
+        "chart_type": (result.get("chart") or {}).get("type", ""),
+        "trail": result.get("agent_trail", []),
         "retries": result.get("retries", 0),
         "completed": not result.get("failed", False),
-        "elapsed_ms": result["elapsed_ms"],
     }
 
 
 def correct_route(inputs, outputs, reference_outputs):
     expected = reference_outputs["expected_route"]
-    return {
-        "key": "correct_route",
-        "score": outputs["route"] == expected,
-        "comment": f"expected={expected} actual={outputs['route']}",
-    }
+    return {"key": "correct_route", "score": outputs["route"] == expected,
+            "comment": f"expected={expected} actual={outputs['route']}"}
+
+
+def correct_status(inputs, outputs, reference_outputs):
+    """Did the agent report back the right status (answered, refused, no data...)?"""
+    expected = reference_outputs["expected_status"]
+    return {"key": "correct_status", "score": outputs["status"] == expected,
+            "comment": f"expected={expected} actual={outputs['status']}"}
+
+
+def correct_chart(inputs, outputs, reference_outputs):
+    expected = reference_outputs["expected_chart"]
+    return {"key": "correct_chart", "score": outputs["chart_type"] == expected,
+            "comment": f"expected={expected or 'none'} actual={outputs['chart_type'] or 'none'}"}
+
+
+def answer_contains_facts(inputs, outputs, reference_outputs):
+    answer = outputs["answer"].lower().replace("\u2011", "-")
+    missing = [w for w in reference_outputs.get("must_contain", []) if w.lower() not in answer]
+    return {"key": "answer_contains_facts", "score": not missing,
+            "comment": f"missing={missing}" if missing else "ok"}
+
+
+def two_way_report(inputs, outputs, reference_outputs):
+    """Every agent must report back: the trail ends with the supervisor's review."""
+    trail = outputs["trail"]
+    return {"key": "two_way_report", "score": bool(trail) and trail[-1] == "supervisor(review)",
+            "comment": " -> ".join(trail)}
 
 
 def completed(inputs, outputs, reference_outputs):
     return {"key": "completed", "score": outputs["completed"]}
 
 
-def answer_contains_facts(inputs, outputs, reference_outputs):
-    words = reference_outputs.get("must_contain", [])
-    answer = outputs["answer"].lower().replace("\u2011", "-")
-    missing = [word for word in words if word.lower() not in answer]
-    return {
-        "key": "answer_contains_facts",
-        "score": not missing,
-        "comment": f"missing={missing}" if missing else "ok",
-    }
-
-
-def chart_created(inputs, outputs, reference_outputs):
-    if reference_outputs["expected_route"] != "chart":
-        return {"key": "chart_created", "score": True}
-    return {"key": "chart_created", "score": outputs["has_chart"]}
-
-
 def no_fallback(inputs, outputs, reference_outputs):
-    return {
-        "key": "no_fallback",
-        "score": outputs["retries"] == 0,
-        "comment": f"retries={outputs['retries']}",
-    }
+    return {"key": "no_fallback", "score": outputs["retries"] == 0, "comment": f"retries={outputs['retries']}"}
 
 
 def main():
@@ -76,9 +82,10 @@ def main():
     results = client.evaluate(
         supervisor_target,
         data=DATASET_NAME,
-        evaluators=[correct_route, completed, answer_contains_facts, chart_created, no_fallback],
-        experiment_prefix="telcopulse-supervisor",
-        description="Routing, completion, facts and fallback checks for TelcoPulse.",
+        evaluators=[correct_route, correct_status, correct_chart, answer_contains_facts,
+                    two_way_report, completed, no_fallback],
+        experiment_prefix="telcopulse-supervisor-v2",
+        description="Two-way supervisor: routing, report status, database checks, charts and memory.",
         max_concurrency=1,
     )
     print(results)

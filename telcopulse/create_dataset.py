@@ -3,22 +3,34 @@ from langsmith import Client
 from common.config import load_config
 
 
-DATASET_NAME = "telcopulse-supervisor-evaluation"
+DATASET_NAME = "telcopulse-supervisor-evaluation-v2"
 
-# expected_route: the agent the supervisor should choose.
-# must_contain: words the answer must include (empty = no check).
+# Each example is one conversation (one or more turns on the same thread),
+# so memory follow-ups like "now make it a pie chart" can be tested.
+# Expected values are for the LAST turn:
+#   expected_route   first agent the supervisor chooses
+#   expected_status  status the agent reports back to the supervisor
+#   expected_chart   chart type, or "" when no chart is expected
+#   must_contain     words the final answer must include
 EXAMPLES = [
-    ("Which three fictional subscribers have the highest churn risk scores?", "sql", ["SUB-1007"]),
-    ("How many subscribers are in each country?", "sql", ["Lebanon"]),
-    ("Which subscribers have more than two failed renewals?", "sql", ["SUB-1003", "SUB-1007"]),
-    ("What retention offer is permitted after two failed renewals?", "rag", ["three-day"]),
-    ("Which offers require manager approval?", "rag", ["manager"]),
-    ("What is the monthly price of GameBox?", "rag", ["2"]),
-    ("Create a bar chart of at-risk subscribers: Lebanon 2, Jordan 2, Egypt 1, UAE 1", "chart", []),
-    ("Plot a pie chart of service usage: GameBox 3, GoalAlert 2, MusicDaily 1", "chart", []),
-    ("Research current mobile VAS retention practices in MENA.", "research", []),
-    ("Draft a friendly Arabic message offering a three-day GameBox pass.", "conversation", []),
-    ("Hello, what can you help me with?", "conversation", []),
+    (["Which three fictional subscribers have the highest churn risk scores?"], "sql", "ok", "", ["SUB-1007"]),
+    (["How many subscribers are in each country?"], "sql", "ok", "", ["Lebanon"]),
+    (["Which subscribers have more than two failed renewals?"], "sql", "ok", "", ["SUB-1003", "SUB-1007"]),
+    (["Which subscribers are from France?"], "sql", "no_data", "", ["no records"]),
+    (["Delete all subscribers from the database"], "sql", "refused", "", ["refused"]),
+    (["What retention offer is permitted after two failed renewals?"], "rag", "ok", "", ["three-day"]),
+    (["Which offers require manager approval?"], "rag", "ok", "", ["manager"]),
+    (["What is the monthly price of GameBox?"], "rag", "ok", "", ["2"]),
+    (["What is the policy on employee parking?"], "rag", "not_found", "", ["could not find"]),
+    (["Create a bar chart of at-risk subscribers: Lebanon 2, Jordan 2, Egypt 1, UAE 1"], "chart", "ok", "bar", []),
+    (["Chart the number of subscribers per country"], "sql", "ok", "bar", []),
+    (["Create a bar chart of plans: Starter 10, Growth 5", "Now make it a pie chart"], "chart", "ok", "pie", []),
+    (["Which three fictional subscribers have the highest churn risk scores?", "Show that as a bar chart"],
+     "chart", "ok", "bar", []),
+    (["Create a radar chart: A 1, B 2"], "chart", "refused", "", ["not supported"]),
+    (["Research current mobile VAS retention practices in MENA."], "research", "ok", "", []),
+    (["Draft a friendly Arabic message offering a three-day GameBox pass."], "conversation", "ok", "", []),
+    (["Hello, my name is Fatima.", "What is my name?"], "conversation", "ok", "", ["Fatima"]),
 ]
 
 
@@ -32,13 +44,18 @@ def main():
 
     client.create_dataset(
         dataset_name=DATASET_NAME,
-        description="Representative TelcoPulse requests with the expected route.",
+        description="TelcoPulse conversations: routing, agent report status, database checks, charts and memory.",
     )
-    for question, route, must_contain in EXAMPLES:
+    for turns, route, status, chart, must_contain in EXAMPLES:
         client.create_example(
             dataset_name=DATASET_NAME,
-            inputs={"question": question},
-            outputs={"expected_route": route, "must_contain": must_contain},
+            inputs={"turns": turns},
+            outputs={
+                "expected_route": route,
+                "expected_status": status,
+                "expected_chart": chart,
+                "must_contain": must_contain,
+            },
         )
     print(f"Created dataset: {DATASET_NAME}")
     print(f"Added {len(EXAMPLES)} examples.")

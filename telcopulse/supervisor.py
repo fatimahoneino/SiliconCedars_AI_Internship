@@ -1,3 +1,15 @@
+"""TelcoPulse supervisor: two-way communication with the agents.
+
+    START -> supervisor -> agent -> supervisor -> (next agent or END)
+
+1. The supervisor sends the request to an agent (routing).
+2. The agent does the work and REPORTS BACK with a status
+   (ok, no_data, not_found, refused, needs_data, db_error).
+3. The supervisor reviews the report: it checks SQL answers against the
+   database rows, sends SQL rows on to the chart agent, or asks for data
+   when the chart agent has none. Then it decides the next step or ends.
+"""
+
 import re
 import sys
 import time
@@ -15,13 +27,16 @@ from telcopulse.state import TelcoPulseState
 
 
 MAX_RETRIES = 2
+MAX_AGENT_CALLS = 3  # safety limit for one request
 ROUTES = {
     "sql": "questions requiring fictional subscriber, subscription, service, renewal, engagement, complaint, country, or churn-risk database records",
     "research": "requests for current public information or reports about telecom, mobile VAS, retention, mobile gaming, or multilingual engagement",
-    "chart": "requests to create a bar, line, or pie chart when labels and numeric values are supplied in the message",
+    "chart": "requests to create a bar, line, or pie chart, including charts of numbers in the message or of the previous result",
     "rag": "questions about internal fictional retention policy, VAS catalog, SMS compliance, customer support rules, or approved offers",
     "conversation": "greetings, capability questions, follow-up conversation, or drafting English or Arabic customer messages",
 }
+CHART_WORDS = ("chart", "graph", "plot", "visualize", "visualise")
+DATA_WORDS = ("subscriber", "subscription", "service", "churn", "country", "renewal", "complaint")
 
 
 def has_word(text, word):
@@ -34,37 +49,24 @@ def has_word(text, word):
     return re.search(pattern, text) is not None
 
 
-CHART_WORDS = ("chart", "graph", "plot", "visualize", "visualise")
-
-
 def wants_database_chart(lowered):
-    """A chart request with no numbers in it, about database data.
+    """A chart about database data with no numbers in the message.
 
-    Example: "Chart the number of subscribers per country".
-    The supervisor sends it to sql first, then passes the rows to chart.
+    Example: "Chart the number of subscribers per country" -> sql, then chart.
     """
     asks_chart = any(has_word(lowered, word) for word in CHART_WORDS)
     has_numbers = re.search(r"\d", lowered) is not None
-    about_data = any(has_word(lowered, word) for word in ("subscriber", "subscription", "service", "churn", "country"))
-    return asks_chart and about_data and not has_numbers
+    about_data = any(has_word(lowered, word) for word in DATA_WORDS)
+    refers_to_memory = agents.REFERENCE_WORDS.search(lowered) is not None
+    return asks_chart and about_data and not has_numbers and not refers_to_memory
 
 
-def route_node(state: TelcoPulseState):
-    question = state["messages"][-1].content
+def choose_route(question):
     lowered = question.lower()
-
-    # Multi-step request: the data must come from the database before charting.
     if wants_database_chart(lowered):
-        return {
-            "route": "sql",
-            "then_chart": True,
-            "agent_trail": ["supervisor"],
-            "chart": None,
-            "data_rows": [],
-        }
+        return "sql", True
 
-    # First try cheap keyword rules. The order matters: the first match wins.
-    # Only if nothing matches do we spend a model call on routing.
+    # Cheap keyword rules first. The order matters: the first match wins.
     keyword_routes = [
         ("chart", CHART_WORDS),
         ("research", ("research", "latest", "web search", "market trend")),
@@ -78,6 +80,7 @@ def route_node(state: TelcoPulseState):
         "",
     )
     if not choice:
+        # Only if no keyword matches, ask the model.
         options = "\n".join(f"{name}: {description}" for name, description in ROUTES.items())
         choice = agents.get_llm().invoke([
             SystemMessage(
@@ -90,21 +93,101 @@ def route_node(state: TelcoPulseState):
             ),
             HumanMessage(question),
         ]).content.strip().lower()
-    choice = "".join(character for character in choice if character.isalpha())
+        choice = "".join(character for character in choice if character.isalpha())
     if choice not in ROUTES:
         choice = "conversation"
-    # Reset per-request fields, because memory keeps the state between turns.
+    return choice, False
+
+
+def finish(state, **extra):
+    """End the request: the final answer goes into the conversation memory."""
     return {
-        "route": choice,
-        "then_chart": False,
+        "next_step": "end",
+        "awaiting_review": False,
+        "messages": [AIMessage(extra.get("answer", state.get("answer", "")))],
+        **extra,
+    }
+
+
+def review_report(state: TelcoPulseState):
+    """The supervisor reads the agent's report and decides what happens next."""
+    agent = state.get("last_agent")
+    status = state.get("report_status", "ok")
+    trail = state.get("agent_trail", []) + ["supervisor(review)"]
+    checks = list(state.get("checks", []))
+    question = state["messages"][-1].content
+
+    if state.get("failed"):
+        return finish(state, agent_trail=trail, checks=checks)
+
+    if state.get("agent_calls", 0) >= MAX_AGENT_CALLS:
+        checks.append("Supervisor: stopped after the maximum number of agent calls.")
+        return finish(state, agent_trail=trail, checks=checks)
+
+    if agent == "sql" and status == "ok":
+        # Check the answer against the database: every ID and number in the
+        # explanation must come from the rows. If not, show the rows instead.
+        problems = agents.check_answer_against_rows(state["answer"], state["data_rows"], question)
+        answer = state["answer"]
+        if problems:
+            checks.append("Supervisor check FAILED: " + "; ".join(problems) + ". Showing the database rows instead.")
+            answer = agents.rows_as_text(state["data_rows"])
+        else:
+            checks.append(f"Supervisor check passed: the answer matches the {len(state['data_rows'])} database rows.")
+        memory = {"kind": "rows", "rows": state["data_rows"]}
+
+        if state.get("then_chart") and "chart" not in state.get("visited", []):
+            # Send the rows on to the chart agent. The chart is the final answer.
+            return {"next_step": "chart", "agent_trail": trail, "checks": checks,
+                    "answer": answer, "last_data": memory, "awaiting_review": False}
+        return finish(state, agent_trail=trail, checks=checks, answer=answer, last_data=memory)
+
+    if agent == "chart" and status == "needs_data":
+        # The chart agent asked for data. If the question is about the
+        # database, get the data from the SQL agent, then chart it.
+        lowered = question.lower()
+        if "sql" not in state.get("visited", []) and any(has_word(lowered, w) for w in DATA_WORDS):
+            checks.append("Supervisor: the chart agent needs data, asking the SQL agent first.")
+            return {"next_step": "sql", "then_chart": True, "agent_trail": trail,
+                    "checks": checks, "awaiting_review": False}
+        return finish(state, agent_trail=trail, checks=checks)
+
+    if agent == "chart" and status == "ok":
+        return finish(state, agent_trail=trail, checks=checks, last_data=state.get("last_data"))
+
+    if status in ("no_data", "not_found", "refused", "db_error"):
+        checks.append(f"Supervisor: {agent} reported '{status}', answer kept as a safe refusal.")
+    return finish(state, agent_trail=trail, checks=checks)
+
+
+def supervisor_node(state: TelcoPulseState):
+    if state.get("awaiting_review"):
+        return review_report(state)
+
+    # A new request: reset the fields of the previous one (memory keeps the rest).
+    question = state["messages"][-1].content
+    route, then_chart = choose_route(question)
+    return {
+        "route": route,
+        "next_step": route,
+        "then_chart": then_chart,
+        "awaiting_review": False,
         "agent_trail": ["supervisor"],
+        "visited": [],
+        "agent_calls": 0,
+        "checks": [],
         "chart": None,
+        "sources": [],
         "data_rows": [],
+        "retries": 0,
+        "failed": False,
+        "answer": "",
+        "report_status": "",
     }
 
 
 def run_with_retries(function, *args):
-    # try once, then retry up to MAX_RETRIES times before giving up
+    # Try once, then retry up to MAX_RETRIES times before giving up.
     last_error = None
     for attempt in range(MAX_RETRIES + 1):
         try:
@@ -114,85 +197,72 @@ def run_with_retries(function, *args):
     raise RuntimeError(str(last_error))
 
 
-def make_agent_node(name, function, needs_history=False, uses_rows=False):
+def make_agent_node(name, function):
     def node(state: TelcoPulseState):
         question = state["messages"][-1].content
-        if needs_history:
+        if name == "conversation":
             arguments = (question, state["messages"])
-        elif uses_rows:
-            arguments = (question, state.get("data_rows") or None)
+        elif name == "chart":
+            arguments = (question, state.get("data_rows") or None, state.get("last_data"))
         else:
             arguments = (question,)
 
-        # When this agent is the second step, keep the work of the first step.
-        earlier_retries = state.get("retries", 0) if uses_rows and state.get("data_rows") else 0
-        earlier_sources = state.get("sources", []) if uses_rows and state.get("data_rows") else []
-
+        common = {
+            "awaiting_review": True,   # report back to the supervisor
+            "last_agent": name,
+            "visited": state.get("visited", []) + [name],
+            "agent_calls": state.get("agent_calls", 0) + 1,
+        }
         try:
             result, retries = run_with_retries(function, *arguments)
         except RuntimeError as exc:
-            message = f"The {name} agent failed after {MAX_RETRIES} retries: {exc}"
             return {
-                "answer": message,
-                "chart": None,
-                "sources": earlier_sources,
+                **common,
+                "report_status": "error",
+                "answer": f"The {name} agent failed after {MAX_RETRIES} retries: {exc}",
                 "failed": True,
-                "retries": earlier_retries + MAX_RETRIES,
-                "then_chart": False,
+                "retries": state.get("retries", 0) + MAX_RETRIES,
                 "agent_trail": state.get("agent_trail", []) + [name],
-                "messages": [AIMessage(message)],
             }
-        answer = result.get("answer", "")
-        trail = result.get("trail", [name])
+
         update = {
-            "answer": answer,
-            "chart": result.get("chart"),
-            "sources": earlier_sources + result.get("sources", []),
-            "retries": earlier_retries + retries,
-            "failed": False,
-            "agent_trail": state.get("agent_trail", []) + trail,
+            **common,
+            "report_status": result.get("status", "ok"),
+            "answer": result.get("answer", ""),
+            "sources": state.get("sources", []) + result.get("sources", []),
+            "retries": state.get("retries", 0) + retries,
+            "agent_trail": state.get("agent_trail", []) + result.get("trail", [name]),
+            "checks": state.get("checks", []) + result.get("checks", []),
         }
         if "rows" in result:
             update["data_rows"] = result["rows"]
-
-        going_to_chart = name == "sql" and state.get("then_chart") and result.get("rows")
-        if not going_to_chart:
-            # Only the final step adds its answer to the conversation memory.
-            update["messages"] = [AIMessage(answer)]
-            update["then_chart"] = False
+        if "chart" in result:
+            update["chart"] = result["chart"]
+        if result.get("data"):
+            update["last_data"] = result["data"]
         return update
     return node
 
 
-def pick_route(state: TelcoPulseState):
-    return state["route"]
-
-
-def after_sql(state: TelcoPulseState):
-    """After the SQL agent: finish, or pass the rows on to the chart agent."""
-    if state.get("then_chart") and state.get("data_rows") and not state.get("failed"):
-        return "chart"
-    return "end"
+def next_step(state: TelcoPulseState):
+    return state["next_step"]
 
 
 def build_app():
     builder = StateGraph(TelcoPulseState)
-    builder.add_node("supervisor", route_node)
-    builder.add_node("sql", make_agent_node("sql", agents.sql_agent))
-    builder.add_node("research", make_agent_node("research", agents.research_team))
-    builder.add_node("chart", make_agent_node("chart", agents.chart_agent, uses_rows=True))
-    builder.add_node("rag", make_agent_node("rag", agents.rag_agent))
-    builder.add_node(
-        "conversation",
-        make_agent_node("conversation", agents.conversation_agent, needs_history=True),
-    )
+    builder.add_node("supervisor", supervisor_node)
+    for name, function in [
+        ("sql", agents.sql_agent),
+        ("research", agents.research_team),
+        ("chart", agents.chart_agent),
+        ("rag", agents.rag_agent),
+        ("conversation", agents.conversation_agent),
+    ]:
+        builder.add_node(name, make_agent_node(name, function))
+        builder.add_edge(name, "supervisor")  # every agent reports back
+
     builder.add_edge(START, "supervisor")
-    builder.add_conditional_edges("supervisor", pick_route, list(ROUTES))
-    # After sql the supervisor may send the rows on to chart (multi-step request).
-    builder.add_conditional_edges("sql", after_sql, {"chart": "chart", "end": END})
-    for route in ROUTES:
-        if route != "sql":
-            builder.add_edge(route, END)
+    builder.add_conditional_edges("supervisor", next_step, {**{r: r for r in ROUTES}, "end": END})
     return builder.compile(checkpointer=MemorySaver())
 
 
@@ -203,8 +273,7 @@ def ask(app, question, thread_id="default"):
     result = app.invoke({"messages": [HumanMessage(question)]}, config)
     result["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 1)
 
-    # Record the request metrics on the LangSmith trace, so they can be
-    # filtered and charted in the LangSmith dashboard.
+    # Record the request metrics on the LangSmith trace.
     run = get_current_run_tree()
     if run is not None:
         run.add_metadata({
@@ -213,6 +282,7 @@ def ask(app, question, thread_id="default"):
             "response_time_ms": result["elapsed_ms"],
             "fallback_count": result.get("retries", 0),
             "completed": not result.get("failed", False),
+            "agent_status": result.get("report_status"),
         })
     return result
 
@@ -222,26 +292,29 @@ def main():
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     load_config()
     init_db()
-    print(f"Database: {get_backend()} | Web search: {agents.search_provider()}")
+    print(f"Database: {get_backend()} | Web search: {agents.search_provider()} | Embeddings: {agents.EMBEDDING_MODEL}")
     app = build_app()
     questions = [
         "Which three fictional subscribers have the highest churn risk scores?",
         "What retention offer is permitted after two failed renewals?",
         "Create a bar chart of at-risk subscribers: Lebanon 2, Jordan 2, Egypt 1, UAE 1",
+        "Now show it as a pie chart",
         "Research current mobile VAS retention practices in MENA.",
         "Draft a friendly Arabic message offering a three-day GameBox pass.",
     ]
-    for index, question in enumerate(questions):
-        result = ask(app, question, thread_id=f"demo-{index}")
+    for question in questions:
+        result = ask(app, question, thread_id="demo")
         print(f"\n{'=' * 72}")
         print(f"Q: {question}")
-        print(f"route: {result['route']}")
+        print(f"route: {result['route']} | status: {result.get('report_status')}")
         print(f"trail: {' -> '.join(result.get('agent_trail', []))}")
         print(f"A: {result['answer']}")
         if result.get("sources"):
             print(f"sources: {', '.join(result['sources'][:3])}")
         if result.get("chart"):
             print(f"chart: {result['chart']['type']}")
+        for check in result.get("checks", []):
+            print(f"check: {check}")
         print(
             f"retries: {result.get('retries', 0)} | "
             f"completed: {not result.get('failed', False)} | "
